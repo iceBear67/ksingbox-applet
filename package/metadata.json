@@ -1,0 +1,18 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Id": "com.icybear.ksingbox",
+        "Name": "Ksingbox",
+        "Description": "Traffic monitor and proxy controls for Clash-compatible cores",
+        "Icon": "network-vpn",
+        "Category": "Network",
+        "License": "MIT",
+        "Version": "0.1.0",
+        "Authors": [
+            {
+                "Name": "icybear"
+            }
+        ]
+    },
+    "X-Plasma-API-Minimum-Version": "6.0"
+}
