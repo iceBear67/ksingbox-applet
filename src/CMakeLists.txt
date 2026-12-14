@@ -1,6 +1,8 @@
 add_library(ksingboxplugin MODULE
     clashclient.cpp
     clashclient.h
+    connectionmodel.cpp
+    connectionmodel.h
     ksingboxplugin.cpp
     ksingboxplugin.h
 )

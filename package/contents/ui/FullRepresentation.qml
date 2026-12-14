@@ -14,6 +14,7 @@ PlasmaExtras.Representation {
 
     property var client: null
     property int chartSeconds: 60
+    property string activeTab: "proxies"
 
     readonly property var activeGroup: {
         if (!client) {
@@ -109,10 +110,15 @@ PlasmaExtras.Representation {
                 id: refreshButton
                 icon.name: "view-refresh"
                 enabled: root.client !== null
-                onClicked: root.client.refresh()
+                onClicked: {
+                    root.client.refresh();
+                    if (root.activeGroup) {
+                        root.client.testGroupDelay(root.activeGroup.name);
+                    }
+                }
 
                 PlasmaComponents3.ToolTip {
-                    text: i18n("Refresh data")
+                    text: i18n("Refresh data and test proxy latency")
                     visible: refreshButton.hovered
                 }
             }
@@ -140,11 +146,6 @@ PlasmaExtras.Representation {
             chartSeconds: root.chartSeconds
         }
 
-        ModeSelector {
-            Layout.fillWidth: true
-            client: root.client
-        }
-
         RowLayout {
             Layout.fillWidth: true
             visible: root.client !== null && root.client.actionError.length > 0
@@ -170,14 +171,94 @@ PlasmaExtras.Representation {
         RowLayout {
             Layout.fillWidth: true
             Layout.topMargin: Kirigami.Units.smallSpacing
+            spacing: Kirigami.Units.smallSpacing
 
-            PlasmaComponents3.Label {
-                text: i18n("Proxy")
-                font.weight: Font.DemiBold
+            Rectangle {
+                id: proxiesTab
+                readonly property bool selected: root.activeTab === "proxies"
+
+                implicitHeight: Kirigami.Units.gridUnit * 1.6
+                implicitWidth: proxiesTabLabel.implicitWidth + Kirigami.Units.largeSpacing * 1.4
+                radius: height / 2
+                color: selected
+                    ? Kirigami.Theme.highlightColor
+                    : Qt.rgba(Kirigami.Theme.textColor.r,
+                              Kirigami.Theme.textColor.g,
+                              Kirigami.Theme.textColor.b,
+                              proxiesTabHover.containsMouse ? 0.12 : 0.06)
+                border.width: 1
+                border.color: selected
+                    ? "transparent"
+                    : Qt.rgba(Kirigami.Theme.textColor.r,
+                              Kirigami.Theme.textColor.g,
+                              Kirigami.Theme.textColor.b,
+                              0.12)
+
+                PlasmaComponents3.Label {
+                    id: proxiesTabLabel
+                    anchors.centerIn: parent
+                    text: i18n("Proxies")
+                    color: proxiesTab.selected
+                        ? Kirigami.Theme.highlightedTextColor
+                        : Kirigami.Theme.textColor
+                    font.pixelSize: Kirigami.Theme.smallFont.pixelSize
+                    font.weight: proxiesTab.selected ? Font.DemiBold : Font.Normal
+                }
+
+                MouseArea {
+                    id: proxiesTabHover
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.activeTab = "proxies"
+                }
+            }
+
+            Rectangle {
+                id: connectionsTab
+                readonly property bool selected: root.activeTab === "connections"
+
+                implicitHeight: Kirigami.Units.gridUnit * 1.6
+                implicitWidth: connectionsTabLabel.implicitWidth + Kirigami.Units.largeSpacing * 1.4
+                radius: height / 2
+                color: selected
+                    ? Kirigami.Theme.highlightColor
+                    : Qt.rgba(Kirigami.Theme.textColor.r,
+                              Kirigami.Theme.textColor.g,
+                              Kirigami.Theme.textColor.b,
+                              connectionsTabHover.containsMouse ? 0.12 : 0.06)
+                border.width: 1
+                border.color: selected
+                    ? "transparent"
+                    : Qt.rgba(Kirigami.Theme.textColor.r,
+                              Kirigami.Theme.textColor.g,
+                              Kirigami.Theme.textColor.b,
+                              0.12)
+
+                PlasmaComponents3.Label {
+                    id: connectionsTabLabel
+                    anchors.centerIn: parent
+                    text: root.client && root.client.connectionCount > 0
+                        ? i18n("Connections (%1)", root.client.connectionCount)
+                        : i18n("Connections")
+                    color: connectionsTab.selected
+                        ? Kirigami.Theme.highlightedTextColor
+                        : Kirigami.Theme.textColor
+                    font.pixelSize: Kirigami.Theme.smallFont.pixelSize
+                    font.weight: connectionsTab.selected ? Font.DemiBold : Font.Normal
+                }
+
+                MouseArea {
+                    id: connectionsTabHover
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.activeTab = "connections"
+                }
             }
 
             PlasmaComponents3.Label {
-                visible: text.length > 0
+                visible: root.activeTab === "proxies" && text.length > 0
                 text: root.activeGroup && root.activeGroup.type !== "Selector"
                     ? i18n("automatic")
                     : ""
@@ -189,21 +270,57 @@ PlasmaExtras.Representation {
                 Layout.fillWidth: true
             }
 
+            Item {
+                visible: root.activeTab === "proxies"
+                implicitWidth: proxiesRefreshButton.implicitWidth
+                implicitHeight: proxiesRefreshButton.implicitHeight
+
+                PlasmaComponents3.ToolButton {
+                    id: proxiesRefreshButton
+                    anchors.fill: parent
+                    visible: !root.client || !root.client.delayTesting
+                    icon.name: "view-refresh"
+                    enabled: root.client !== null && root.client.connected && !root.client.delayTesting
+                    onClicked: {
+                        if (root.activeGroup) {
+                            root.client.testGroupDelay(root.activeGroup.name);
+                        } else {
+                            root.client.refreshProxies();
+                        }
+                    }
+
+                    PlasmaComponents3.ToolTip {
+                        text: i18n("Test proxy latency")
+                        visible: proxiesRefreshButton.hovered
+                    }
+                }
+
+                PlasmaComponents3.BusyIndicator {
+                    anchors.centerIn: parent
+                    width: Kirigami.Units.iconSizes.smallMedium
+                    height: Kirigami.Units.iconSizes.smallMedium
+                    visible: root.client !== null && root.client.delayTesting
+                    running: visible
+                }
+            }
+
             PlasmaComponents3.ToolButton {
-                id: proxiesRefreshButton
-                icon.name: "view-refresh"
-                enabled: root.client !== null && root.client.connected
-                onClicked: root.client.refreshProxies()
+                id: closeAllConnectionsButton
+                visible: root.activeTab === "connections"
+                icon.name: "window-close"
+                enabled: root.client !== null && root.client.connected && root.client.connectionCount > 0
+                onClicked: root.client.closeAllConnections()
 
                 PlasmaComponents3.ToolTip {
-                    text: i18n("Update proxy groups and latency")
-                    visible: proxiesRefreshButton.hovered
+                    text: i18n("Close all connections")
+                    visible: closeAllConnectionsButton.hovered
                 }
             }
         }
 
         ListView {
             id: groupList
+            visible: root.activeTab === "proxies"
             Layout.fillWidth: true
             Layout.preferredHeight: Kirigami.Units.gridUnit * 1.7
             clip: true
@@ -262,6 +379,7 @@ PlasmaExtras.Representation {
         }
 
         Item {
+            visible: root.activeTab === "proxies"
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.minimumHeight: Kirigami.Units.gridUnit * 6
@@ -376,6 +494,14 @@ PlasmaExtras.Representation {
                     return "";
                 }
             }
+        }
+
+        ConnectionsView {
+            visible: root.activeTab === "connections"
+            Layout.fillWidth: true
+            Layout.fillHeight: true
+            Layout.minimumHeight: Kirigami.Units.gridUnit * 6
+            client: root.client
         }
     }
 }

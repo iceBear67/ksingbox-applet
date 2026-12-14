@@ -7,17 +7,20 @@
 #include <QNetworkReply>
 #include <QSettings>
 #include <QTimer>
+#include <QUrlQuery>
 
 #include <algorithm>
 
 namespace {
 constexpr int kPollIntervalMs = 2000;
 constexpr int kSampleIntervalMs = 1000;
-constexpr int kDetailsIntervalMs = 15000;
 constexpr int kVersionIntervalMs = 300000;
 constexpr int kReconnectIntervalMs = 3000;
 constexpr int kSaveIntervalMs = 30000;
 constexpr int kRequestTimeoutMs = 5000;
+constexpr int kDelayTestTimeoutMs = 5000;
+constexpr int kDelayRequestTimeoutMs = 7000;
+constexpr const char *kDelayTestUrl = "https://www.gstatic.com/generate_204";
 constexpr int kHistoryLimit = 600;
 constexpr int kWebSocketStaleMs = 2500;
 constexpr int kHttpFreshMs = 15000;
@@ -62,9 +65,6 @@ ClashClient::ClashClient(QObject *parent)
     m_sampleTimer.setTimerType(Qt::CoarseTimer);
     connect(&m_sampleTimer, &QTimer::timeout, this, &ClashClient::appendSample);
     m_sampleTimer.start();
-
-    m_detailsTimer.setInterval(kDetailsIntervalMs);
-    connect(&m_detailsTimer, &QTimer::timeout, this, &ClashClient::fetchConfigs);
 
     m_versionTimer.setInterval(kVersionIntervalMs);
     connect(&m_versionTimer, &QTimer::timeout, this, &ClashClient::fetchVersion);
@@ -203,13 +203,10 @@ void ClashClient::setActive(bool active)
     m_active = active;
     emit activeChanged();
     if (active) {
-        m_detailsTimer.start();
         setActionError(QString());
-        fetchConfigs();
+        fetchConnections();
         fetchProxies();
         fetchVersion();
-    } else {
-        m_detailsTimer.stop();
     }
 }
 
@@ -226,58 +223,6 @@ QString ClashClient::coreName() const
 QString ClashClient::version() const
 {
     return m_version;
-}
-
-QString ClashClient::mode() const
-{
-    return m_mode;
-}
-
-bool ClashClient::modeChanging() const
-{
-    return m_modeChanging;
-}
-
-void ClashClient::setMode(const QString &mode)
-{
-    const QString normalized = mode.trimmed().toLower();
-    if (normalized != QLatin1String("rule")
-        && normalized != QLatin1String("global")
-        && normalized != QLatin1String("direct")) {
-        return;
-    }
-    if (normalized == m_mode || m_modeChanging) {
-        return;
-    }
-
-    const QString previous = m_mode;
-    m_mode = normalized;
-    emit modeChanged();
-    m_modeChanging = true;
-    emit modeChangingChanged();
-    setActionError(QString());
-
-    QJsonObject body;
-    body.insert(QStringLiteral("mode"), normalized);
-    sendCommand(makeRequest(QStringLiteral("/configs")),
-                QStringLiteral("PATCH"),
-                QJsonDocument(body).toJson(QJsonDocument::Compact),
-                [this]() {
-                    m_modeChanging = false;
-                    m_modeAppliedAt = QDateTime::currentDateTime();
-                    emit modeChangingChanged();
-                    QTimer::singleShot(400, this, &ClashClient::fetchConfigs);
-                },
-                [this, normalized, previous](const QString &error) {
-                    if (m_mode == normalized) {
-                        m_mode = previous;
-                        emit modeChanged();
-                    }
-                    m_modeChanging = false;
-                    emit modeChangingChanged();
-                    setActionError(QStringLiteral("Switching mode failed: %1").arg(error));
-                    fetchConfigs();
-                });
 }
 
 QString ClashClient::lastError() const
@@ -325,6 +270,16 @@ int ClashClient::connectionCount() const
     return m_connectionCount;
 }
 
+ConnectionModel *ClashClient::connections()
+{
+    return &m_connections;
+}
+
+bool ClashClient::delayTesting() const
+{
+    return m_delayTesting;
+}
+
 QVariantList ClashClient::proxyGroups() const
 {
     return m_proxyGroups;
@@ -354,7 +309,6 @@ void ClashClient::refresh()
     }
     setActionError(QString());
     fetchConnections();
-    fetchConfigs();
     fetchProxies();
     fetchVersion();
 }
@@ -362,6 +316,100 @@ void ClashClient::refresh()
 void ClashClient::refreshProxies()
 {
     fetchProxies();
+}
+
+void ClashClient::testGroupDelay(const QString &groupName)
+{
+    if (!isConfigured() || groupName.isEmpty() || m_delayTesting) {
+        return;
+    }
+
+    m_delayTesting = true;
+    emit delayTestingChanged();
+    setActionError(QString());
+
+    const QUrl base = endpoint(QString());
+    const QByteArray encodedUrl = base.toEncoded()
+        + QByteArrayLiteral("/group/")
+        + QUrl::toPercentEncoding(groupName)
+        + QByteArrayLiteral("/delay");
+    QUrl url = QUrl::fromEncoded(encodedUrl);
+    QUrlQuery query;
+    query.addQueryItem(QStringLiteral("url"), QString::fromLatin1(kDelayTestUrl));
+    query.addQueryItem(QStringLiteral("timeout"), QString::number(kDelayTestTimeoutMs));
+    url.setQuery(query);
+
+    QNetworkRequest request(url);
+    request.setRawHeader("Accept", "application/json");
+    if (!m_secret.isEmpty()) {
+        request.setRawHeader("Authorization", "Bearer " + m_secret.toUtf8());
+    }
+
+    const QString label = QStringLiteral("/group/%1/delay").arg(groupName);
+    requestJson(request,
+                label,
+                kDelayRequestTimeoutMs,
+                [this, groupName](const QJsonObject &payload) {
+                    m_delayTesting = false;
+                    emit delayTestingChanged();
+                    applyGroupDelays(groupName, payload);
+                    scheduleProxiesRefresh();
+                },
+                [this](const QString &error) {
+                    m_delayTesting = false;
+                    emit delayTestingChanged();
+                    setActionError(QStringLiteral("Latency test failed: %1").arg(error));
+                    scheduleProxiesRefresh();
+                });
+}
+
+void ClashClient::closeConnection(const QString &id)
+{
+    if (!isConfigured() || id.isEmpty()) {
+        return;
+    }
+
+    setActionError(QString());
+
+    const QUrl base = endpoint(QString());
+    const QByteArray encodedUrl = base.toEncoded()
+        + QByteArrayLiteral("/connections/")
+        + QUrl::toPercentEncoding(id);
+    QNetworkRequest request(QUrl::fromEncoded(encodedUrl));
+    if (!m_secret.isEmpty()) {
+        request.setRawHeader("Authorization", "Bearer " + m_secret.toUtf8());
+    }
+
+    sendCommand(request,
+                QStringLiteral("DELETE"),
+                QByteArray(),
+                [this]() {
+                    scheduleConnectionsRefresh();
+                },
+                [this](const QString &error) {
+                    setActionError(QStringLiteral("Closing connection failed: %1").arg(error));
+                    scheduleConnectionsRefresh();
+                });
+}
+
+void ClashClient::closeAllConnections()
+{
+    if (!isConfigured()) {
+        return;
+    }
+
+    setActionError(QString());
+
+    sendCommand(makeRequest(QStringLiteral("/connections")),
+                QStringLiteral("DELETE"),
+                QByteArray(),
+                [this]() {
+                    scheduleConnectionsRefresh();
+                },
+                [this](const QString &error) {
+                    setActionError(QStringLiteral("Closing connections failed: %1").arg(error));
+                    scheduleConnectionsRefresh();
+                });
 }
 
 void ClashClient::selectProxy(const QString &groupName, const QString &proxyName)
@@ -451,12 +499,14 @@ void ClashClient::restartNetwork(bool resetStats)
     m_lastConnectionsAt = QDateTime();
     m_reconnectDelay = kReconnectIntervalMs;
     m_connectionsInFlight = false;
-    m_configsInFlight = false;
+    m_connectionsRefreshPending = false;
     m_proxiesInFlight = false;
+    m_proxiesRefreshPending = false;
     m_versionInFlight = false;
-    m_modeChanging = false;
-    m_modeAppliedAt = QDateTime();
-    emit modeChangingChanged();
+    if (m_delayTesting) {
+        m_delayTesting = false;
+        emit delayTestingChanged();
+    }
     setActionError(QString());
 
     if (resetStats) {
@@ -474,13 +524,11 @@ void ClashClient::restartNetwork(bool resetStats)
         m_isMihomo = false;
         emit versionChanged();
 
-        m_mode.clear();
-        emit modeChanged();
-
         if (m_connectionCount != 0) {
             m_connectionCount = 0;
             emit connectionsChanged();
         }
+        m_connections.clear();
         if (!m_proxyGroups.isEmpty()) {
             m_proxyGroups.clear();
             emit proxiesChanged();
@@ -503,7 +551,6 @@ void ClashClient::restartNetwork(bool resetStats)
 
     openSocket();
     fetchConnections();
-    fetchConfigs();
     fetchVersion();
     if (m_active) {
         fetchProxies();
@@ -572,12 +619,21 @@ void ClashClient::requestJson(const QString &path,
                               const std::function<void(const QJsonObject &)> &onSuccess,
                               const std::function<void(const QString &)> &onFailure)
 {
+    requestJson(makeRequest(path), path, kRequestTimeoutMs, onSuccess, onFailure);
+}
+
+void ClashClient::requestJson(const QNetworkRequest &request,
+                              const QString &label,
+                              int timeoutMs,
+                              const std::function<void(const QJsonObject &)> &onSuccess,
+                              const std::function<void(const QString &)> &onFailure)
+{
     if (!isConfigured()) {
         return;
     }
 
     const quint64 generation = m_generation;
-    QNetworkReply *reply = m_network.get(makeRequest(path));
+    QNetworkReply *reply = m_network.get(request);
 
     QTimer *timeout = new QTimer(reply);
     timeout->setSingleShot(true);
@@ -587,9 +643,9 @@ void ClashClient::requestJson(const QString &path,
             reply->abort();
         }
     });
-    timeout->start(kRequestTimeoutMs);
+    timeout->start(timeoutMs);
 
-    connect(reply, &QNetworkReply::finished, this, [this, reply, generation, path, onSuccess, onFailure]() {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, generation, label, onSuccess, onFailure]() {
         const QNetworkReply::NetworkError error = reply->error();
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const QString message = replyError(reply);
@@ -619,7 +675,7 @@ void ClashClient::requestJson(const QString &path,
         const QJsonDocument document = QJsonDocument::fromJson(data, &parseError);
         if (parseError.error != QJsonParseError::NoError || !document.isObject()) {
             if (onFailure) {
-                onFailure(QStringLiteral("Invalid response from %1").arg(path));
+                onFailure(QStringLiteral("Invalid response from %1").arg(label));
             }
             return;
         }
@@ -642,7 +698,9 @@ void ClashClient::sendCommand(const QNetworkRequest &request,
 
     const quint64 generation = m_generation;
     QNetworkRequest networkRequest = request;
-    networkRequest.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    if (!body.isEmpty()) {
+        networkRequest.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
+    }
     QNetworkReply *reply = m_network.sendCustomRequest(networkRequest, method.toUtf8(), body);
 
     QTimer *timeout = new QTimer(reply);
@@ -687,27 +745,18 @@ void ClashClient::fetchConnections()
                 [this](const QJsonObject &payload) {
                     m_connectionsInFlight = false;
                     handleConnections(payload);
+                    if (m_connectionsRefreshPending) {
+                        m_connectionsRefreshPending = false;
+                        fetchConnections();
+                    }
                 },
                 [this](const QString &error) {
                     m_connectionsInFlight = false;
                     setLastError(error);
-                });
-}
-
-void ClashClient::fetchConfigs()
-{
-    if (!isConfigured() || m_configsInFlight) {
-        return;
-    }
-    m_configsInFlight = true;
-    requestJson(QStringLiteral("/configs"),
-                [this](const QJsonObject &payload) {
-                    m_configsInFlight = false;
-                    handleConfigs(payload);
-                },
-                [this](const QString &error) {
-                    m_configsInFlight = false;
-                    setLastError(error);
+                    if (m_connectionsRefreshPending) {
+                        m_connectionsRefreshPending = false;
+                        fetchConnections();
+                    }
                 });
 }
 
@@ -721,11 +770,82 @@ void ClashClient::fetchProxies()
                 [this](const QJsonObject &payload) {
                     m_proxiesInFlight = false;
                     handleProxies(payload);
+                    if (m_proxiesRefreshPending) {
+                        m_proxiesRefreshPending = false;
+                        fetchProxies();
+                    }
                 },
                 [this](const QString &error) {
                     m_proxiesInFlight = false;
                     setLastError(error);
+                    if (m_proxiesRefreshPending) {
+                        m_proxiesRefreshPending = false;
+                        fetchProxies();
+                    }
                 });
+}
+
+void ClashClient::scheduleConnectionsRefresh()
+{
+    if (m_connectionsInFlight) {
+        m_connectionsRefreshPending = true;
+    } else {
+        fetchConnections();
+    }
+}
+
+void ClashClient::scheduleProxiesRefresh()
+{
+    if (m_proxiesInFlight) {
+        m_proxiesRefreshPending = true;
+    } else {
+        fetchProxies();
+    }
+}
+
+void ClashClient::applyGroupDelays(const QString &groupName, const QJsonObject &delays)
+{
+    if (m_proxyGroups.isEmpty()) {
+        return;
+    }
+
+    QVariantList groups = m_proxyGroups;
+    bool changed = false;
+
+    for (int i = 0; i < groups.size(); ++i) {
+        QVariantMap group = groups.at(i).toMap();
+        const bool isTargetGroup = group.value(QStringLiteral("name")).toString() == groupName;
+        QVariantList nodes = group.value(QStringLiteral("nodes")).toList();
+        bool groupChanged = false;
+
+        for (int j = 0; j < nodes.size(); ++j) {
+            QVariantMap node = nodes.at(j).toMap();
+            const QString nodeName = node.value(QStringLiteral("name")).toString();
+            const bool hasDelay = delays.contains(nodeName);
+            if (!isTargetGroup && !hasDelay) {
+                continue;
+            }
+            const qint64 nextDelay = hasDelay
+                ? delays.value(nodeName).toVariant().toLongLong()
+                : 0;
+            if (node.value(QStringLiteral("delay")).toLongLong() != nextDelay) {
+                node.insert(QStringLiteral("delay"), nextDelay);
+                nodes[j] = node;
+                groupChanged = true;
+            }
+        }
+
+        if (groupChanged) {
+            group.insert(QStringLiteral("nodes"), nodes);
+            groups[i] = group;
+            changed = true;
+        }
+    }
+
+    if (changed) {
+        m_proxyGroups = groups;
+        emit proxiesChanged();
+    }
 }
 
 void ClashClient::fetchVersion()
@@ -748,10 +868,14 @@ void ClashClient::fetchVersion()
 void ClashClient::handleConnections(const QJsonObject &payload)
 {
     const QDateTime now = QDateTime::currentDateTime();
-    const int count = payload.value(QStringLiteral("connections")).toArray().size();
+    const QJsonArray connections = payload.value(QStringLiteral("connections")).toArray();
+    const int count = connections.size();
     if (count != m_connectionCount) {
         m_connectionCount = count;
         emit connectionsChanged();
+    }
+    if (m_active) {
+        m_connections.updateFromJson(connections, now);
     }
 
     const qint64 totalUpload = static_cast<qint64>(payload.value(QStringLiteral("uploadTotal")).toDouble());
@@ -788,28 +912,6 @@ void ClashClient::handleConnections(const QJsonObject &payload)
     m_lastTotalUpload = totalUpload;
     m_lastTotalDownload = totalDownload;
     m_lastConnectionsAt = now;
-}
-
-void ClashClient::handleConfigs(const QJsonObject &payload)
-{
-    if (m_modeChanging) {
-        return;
-    }
-    const QString mode = payload.value(QStringLiteral("mode")).toString();
-    if (mode != m_mode
-        && m_modeAppliedAt.isValid()
-        && m_modeAppliedAt.msecsTo(QDateTime::currentDateTime()) < 3000) {
-        return;
-    }
-    if (mode != QLatin1String("rule")
-        && mode != QLatin1String("global")
-        && mode != QLatin1String("direct")) {
-        return;
-    }
-    if (mode != m_mode) {
-        m_mode = mode;
-        emit modeChanged();
-    }
 }
 
 void ClashClient::handleProxies(const QJsonObject &payload)
@@ -960,11 +1062,13 @@ void ClashClient::updateConnectedState()
         emit stateChanged();
         if (online && m_active) {
             fetchProxies();
-            fetchConfigs();
         }
-        if (!online && m_connectionCount != 0) {
-            m_connectionCount = 0;
-            emit connectionsChanged();
+        if (!online) {
+            if (m_connectionCount != 0) {
+                m_connectionCount = 0;
+                emit connectionsChanged();
+            }
+            m_connections.clear();
         }
     }
 }
